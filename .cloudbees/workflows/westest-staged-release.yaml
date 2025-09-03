@@ -1,0 +1,101 @@
+apiVersion: automation.cloudbees.io/v1alpha1
+kind: workflow
+name: Staged release workflow
+on:
+  workflow_dispatch:
+    inputs:
+      manifest:
+        type: string
+        required: true
+        description: This is a system-generated parameter and is required for use in
+          application releases. Refer to
+          https://docs.cloudbees.com/docs/cloudbees-platform/latest/applications/releases#manifest
+          for the expected format
+metadata:
+  stages/v1alpha1:
+    - name: Pre-prod
+      jobs:
+        - deploy-pre-prod
+        - evidence-collection
+        - exit_gate
+    - name: Production
+      jobs:
+        - SN-approval
+        - deploy-production
+        - Prod_Approval
+jobs:
+  evidence-collection:
+    outputs:
+      commit_id: ${{ steps.commitinfo.outputs.commit_id }}
+      commit_msg: ${{ steps.commitinfo.outputs.commit_msg }}
+      jira_key: ${{ steps.commitinfo.outputs.jira_key }}
+    steps:
+      - run: |
+          git config --global --add safe.directory /cloudbees/workspace
+        uses: docker://alpine/git:latest
+        name: Configure git
+      - uses: cloudbees-io/checkout@v1
+        name: Checkout
+      - run: |
+          COMMIT_ID="bd789174b2e609d9754809434a5964d68bcd42d1"
+          COMMIT_MSG="Delete smoke test"
+          echo "Commit ID: $COMMIT_ID"
+          echo "Commit Message: $COMMIT_MSG"
+          # Extract the JIRA issue key (assuming format like PROJECTKEY-123)
+          #JIRA_KEY=$(echo "$COMMIT_MSG" | grep -oE "[A-Z]+-[0-9]+")
+          JIRA_KEY=CBP-1234
+          echo "${COMMIT_ID}" >> $CLOUDBEES_OUTPUTS/commit_id
+          echo "${COMMIT_MSG}" >> $CLOUDBEES_OUTPUTS/commit_msg
+          echo "${JIRA_KEY}" >> $CLOUDBEES_OUTPUTS/jira_key
+        uses: docker://alpine/git:latest
+        name: Get Commit Info
+        id: commitinfo
+      - with:
+          content: |-
+            ## JIRA Information
+            - **JIRA Issue Key:** "${{ steps.commitinfo.outputs.jira_key }}"
+            ## Commit Information
+            - **Commit ID:** "${{ steps.commitinfo.outputs.commit_id }}"
+            - **Commit Message:** "${{ steps.commitinfo.outputs.commit_msg }}" 
+        uses: cloudbees-io/publish-evidence-item@v1
+        name: Publish evidence
+  deploy-pre-prod:
+    needs: evidence-collection
+    uses: cloudbees-days/hackers-app/.cloudbees/workflows/deployer.yaml
+    with:
+      manifest: ${{ inputs.manifest }}
+      environment: hacker-pre
+    secrets: inherit
+    vars: inherit
+  SN-approval:
+    needs: exit_gate
+    uses: cloudbees-days/hackers-app/.cloudbees/workflows/sn-approval.yaml
+    secrets: inherit
+    vars: inherit
+  deploy-production:
+    needs: SN-approval
+    steps:
+      - name: Deploy
+        uses: docker://golang:1.20.3-alpine3.17
+        shell: sh
+        run: |
+          echo Ready to deploy to Production
+  exit_gate:
+    needs: deploy-pre-prod
+    steps:
+      - with:
+          content: |-
+            ## Exit Gates Results
+            ${{vars.PETCLINIC_DEV_EXIT_GATE}} 
+        uses: cloudbees-io/publish-evidence-item@v1
+        name: Publish Results
+  Prod_Approval:
+    needs:
+      - deploy-production
+    timeout-minutes: 4320
+    with:
+      instructions: ""
+      disallowLaunchByUser: false
+      approvers: ""
+      notifyAllEligibleUsers: false
+    delegates: cloudbees-io/manual-approval/custom-job.yml@v1
